@@ -12,8 +12,10 @@ const BULK_UPLOAD_FIELDS = [
   { key: 'quantityInStock', label: 'Quantity in Stock', type: 'number' },
   { key: 'unitCost', label: 'Unit Cost', type: 'number' },
   { key: 'unitCostCurrency', label: 'Unit Cost Currency (LRD / USD)', type: 'enum' },
+  { key: 'sellingPrice', label: 'Selling Price (choose currency per item)', type: 'number' },
   { key: 'sellingPriceLRD', label: 'Selling Price (LRD)', type: 'number' },
   { key: 'sellingPriceUSD', label: 'Selling Price (USD)', type: 'number' },
+  { key: 'wholesalePrice', label: 'Wholesale Price (choose currency per item)', type: 'number' },
   { key: 'wholesalePriceLRD', label: 'Wholesale Price (LRD)', type: 'number' },
   { key: 'wholesalePriceUSD', label: 'Wholesale Price (USD)', type: 'number' },
   { key: 'restockLevel', label: 'Restock Level', type: 'number' },
@@ -52,9 +54,10 @@ const parseDateValue = (value) => {
   return str
 }
 
-const sanitizeBulkRow = (rawRow = {}) => {
+const sanitizeBulkRow = (rawRow = {}, exchangeRate = 197) => {
   const cleaned = {}
   const warnings = []
+  const rate = Number(exchangeRate) > 0 ? Number(exchangeRate) : 197
 
   for (const [key, rawValue] of Object.entries(rawRow)) {
     if (!ALLOWED_FIELD_KEYS.has(key)) continue
@@ -77,6 +80,32 @@ const sanitizeBulkRow = (rawRow = {}) => {
       cleaned.expirationDate = parseDateValue(rawValue)
     } else {
       cleaned[key] = strVal
+    }
+  }
+
+  if (cleaned.sellingPrice !== undefined) {
+    const currency = String(rawRow.sellingPriceCurrency || 'LRD').toUpperCase() === 'USD' ? 'USD' : 'LRD'
+    const amount = cleaned.sellingPrice
+    delete cleaned.sellingPrice
+    if (currency === 'USD') {
+      cleaned.sellingPriceUSD = Number(amount.toFixed(2))
+      cleaned.sellingPriceLRD = Number((amount * rate).toFixed(2))
+    } else {
+      cleaned.sellingPriceLRD = Number(amount.toFixed(2))
+      cleaned.sellingPriceUSD = Number((amount / rate).toFixed(2))
+    }
+  }
+
+  if (cleaned.wholesalePrice !== undefined) {
+    const currency = String(rawRow.wholesalePriceCurrency || 'LRD').toUpperCase() === 'USD' ? 'USD' : 'LRD'
+    const amount = cleaned.wholesalePrice
+    delete cleaned.wholesalePrice
+    if (currency === 'USD') {
+      cleaned.wholesalePriceUSD = Number(amount.toFixed(2))
+      cleaned.wholesalePriceLRD = Number((amount * rate).toFixed(2))
+    } else {
+      cleaned.wholesalePriceLRD = Number(amount.toFixed(2))
+      cleaned.wholesalePriceUSD = Number((amount / rate).toFixed(2))
     }
   }
 
@@ -173,7 +202,7 @@ const adjustQuantity = async (id, delta) => {
   return findById(id)
 }
 
-const bulkUpsert = async ({ storeId, ownerId = '', rows = [] }) => {
+const bulkUpsert = async ({ storeId, ownerId = '', rows = [], exchangeRate = 197 }) => {
   const existing = await findAll({ storeId })
   const byName = new Map()
   for (const product of existing) {
@@ -192,7 +221,7 @@ const bulkUpsert = async ({ storeId, ownerId = '', rows = [] }) => {
   const pendingOpById = new Map()
 
   rows.forEach((rawRow, index) => {
-    const { cleaned, warnings: rowWarnings } = sanitizeBulkRow(rawRow)
+    const { cleaned, warnings: rowWarnings } = sanitizeBulkRow(rawRow, exchangeRate)
     if (rowWarnings.length > 0) {
       warnings.push(`Row ${index + 1}: ${rowWarnings.join('; ')}`)
     }
@@ -261,6 +290,34 @@ const bulkUpsert = async ({ storeId, ownerId = '', rows = [] }) => {
   }
 }
 
+const bulkDelete = async ({ storeId, productIds = [], deleteAll = false }) => {
+  if (!storeId) return { deleted: 0 }
+
+  let idsToDelete = []
+  if (deleteAll) {
+    const existing = await findAll({ storeId })
+    idsToDelete = existing.map(p => p.id)
+  } else {
+    const requested = [...new Set((Array.isArray(productIds) ? productIds : []).filter(Boolean))]
+    if (requested.length === 0) return { deleted: 0 }
+    const existing = await findAll({ storeId })
+    const validIds = new Set(existing.map(p => p.id))
+    idsToDelete = requested.filter(id => validIds.has(id))
+  }
+
+  const BATCH_SIZE = 400
+  for (let i = 0; i < idsToDelete.length; i += BATCH_SIZE) {
+    const batch = db.batch()
+    const chunk = idsToDelete.slice(i, i + BATCH_SIZE)
+    for (const id of chunk) {
+      batch.delete(collection.doc(id))
+    }
+    await batch.commit()
+  }
+
+  return { deleted: idsToDelete.length }
+}
+
 module.exports = {
   collection,
   defaults,
@@ -272,5 +329,6 @@ module.exports = {
   remove,
   findAll,
   adjustQuantity,
-  bulkUpsert
+  bulkUpsert,
+  bulkDelete
 }

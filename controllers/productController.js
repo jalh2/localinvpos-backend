@@ -1,6 +1,7 @@
 const asyncHandler = require('express-async-handler')
 const productModel = require('../models/productModel')
 const storeModel = require('../models/storeModel')
+const currencyRateModel = require('../models/currencyRateModel')
 const { getScope } = require('../middleware/auth')
 const { makeItemId } = require('../utils/ids')
 
@@ -23,12 +24,46 @@ const bulkUploadProducts = asyncHandler(async (req, res) => {
   }
 
   let ownerId = scope.ownerId || req.body.ownerId || ''
-  if (!ownerId) {
-    const store = await storeModel.findById(storeId)
-    if (store && store.ownerId) ownerId = store.ownerId
+  let store = null
+  if (!ownerId || !req.body.exchangeRate) {
+    store = await storeModel.findById(storeId)
+    if (!ownerId && store && store.ownerId) ownerId = store.ownerId
   }
 
-  const result = await productModel.bulkUpsert({ storeId, ownerId, rows })
+  let exchangeRate = Number(req.body.exchangeRate) || 0
+  if (!exchangeRate) {
+    try {
+      const rateDoc = await currencyRateModel.getCurrent({ storeId })
+      exchangeRate = Number(rateDoc && rateDoc.lrdToUsd) || 0
+    } catch (e) {
+      exchangeRate = 0
+    }
+  }
+  if (!exchangeRate && store && store.exchangeRateUsdToLrd) {
+    exchangeRate = Number(store.exchangeRateUsdToLrd) || 0
+  }
+  if (!exchangeRate) exchangeRate = currencyRateModel.DEFAULT_RATE
+
+  const result = await productModel.bulkUpsert({ storeId, ownerId, rows, exchangeRate })
+  res.json(result)
+})
+
+const bulkDeleteProducts = asyncHandler(async (req, res) => {
+  const scope = getScope(req)
+  const storeId = req.body.storeId || scope.storeId || ''
+  if (!storeId) {
+    res.status(400)
+    throw new Error('storeId is required for bulk delete')
+  }
+
+  const deleteAll = Boolean(req.body.deleteAll)
+  const productIds = Array.isArray(req.body.productIds) ? req.body.productIds : []
+  if (!deleteAll && productIds.length === 0) {
+    res.status(400)
+    throw new Error('Provide productIds or set deleteAll to true')
+  }
+
+  const result = await productModel.bulkDelete({ storeId, productIds, deleteAll })
   res.json(result)
 })
 
@@ -76,4 +111,4 @@ const restockProduct = asyncHandler(async (req, res) => {
   res.json(product)
 })
 
-module.exports = { listProducts, createProduct, getProduct, updateProduct, deleteProduct, restockProduct, getBulkFields, bulkUploadProducts }
+module.exports = { listProducts, createProduct, getProduct, updateProduct, deleteProduct, restockProduct, getBulkFields, bulkUploadProducts, bulkDeleteProducts }
