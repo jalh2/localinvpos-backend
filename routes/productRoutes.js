@@ -1,10 +1,12 @@
 const express = require('express')
 const { requireAuth, requireRole } = require('../middleware/auth')
-const { listProducts, createProduct, getProduct, updateProduct, deleteProduct, restockProduct } = require('../controllers/productController')
+const { listProducts, createProduct, getProduct, updateProduct, deleteProduct, restockProduct, getBulkFields, bulkUploadProducts } = require('../controllers/productController')
 
 const router = express.Router()
 
 router.use(requireAuth)
+router.get('/bulk-fields', requireRole('owner', 'superadmin'), getBulkFields)
+router.post('/bulk', requireRole('owner', 'superadmin'), bulkUploadProducts)
 router.get('/', listProducts)
 router.post('/', requireRole('owner', 'superadmin'), createProduct)
 router.get('/:id', getProduct)

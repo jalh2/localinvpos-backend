@@ -1,6 +1,87 @@
 const { db, admin } = require('../config')
+const { makeItemId } = require('../utils/ids')
 
 const collection = db.collection('products')
+
+const BULK_UPLOAD_FIELDS = [
+  { key: 'productName', label: 'Product Name', type: 'string', hint: 'Used to match existing products for updates' },
+  { key: 'itemID', label: 'Item ID / SKU', type: 'string' },
+  { key: 'category', label: 'Category', type: 'string' },
+  { key: 'brand', label: 'Brand', type: 'string' },
+  { key: 'productType', label: 'Product Type (retail / wholesale)', type: 'enum' },
+  { key: 'quantityInStock', label: 'Quantity in Stock', type: 'number' },
+  { key: 'unitCost', label: 'Unit Cost', type: 'number' },
+  { key: 'unitCostCurrency', label: 'Unit Cost Currency (LRD / USD)', type: 'enum' },
+  { key: 'sellingPriceLRD', label: 'Selling Price (LRD)', type: 'number' },
+  { key: 'sellingPriceUSD', label: 'Selling Price (USD)', type: 'number' },
+  { key: 'wholesalePriceLRD', label: 'Wholesale Price (LRD)', type: 'number' },
+  { key: 'wholesalePriceUSD', label: 'Wholesale Price (USD)', type: 'number' },
+  { key: 'restockLevel', label: 'Restock Level', type: 'number' },
+  { key: 'warningLimit', label: 'Warning Limit', type: 'number' },
+  { key: 'supplier', label: 'Supplier', type: 'string' },
+  { key: 'storageLocation', label: 'Storage Location', type: 'string' },
+  { key: 'expirationDate', label: 'Expiration Date', type: 'date' },
+  { key: 'barcode', label: 'Barcode', type: 'string' },
+  { key: 'notes', label: 'Notes', type: 'string' },
+  { key: 'image', label: 'Image URL', type: 'string' }
+]
+
+const NUMERIC_FIELDS = new Set(BULK_UPLOAD_FIELDS.filter(f => f.type === 'number').map(f => f.key))
+const ALLOWED_FIELD_KEYS = new Set(BULK_UPLOAD_FIELDS.map(f => f.key))
+
+const parseNumber = (value) => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  const cleaned = String(value).replace(/[,$\s]|L\$/gi, '').trim()
+  if (!cleaned) return null
+  const parsed = Number(cleaned)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+const parseDateValue = (value) => {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString()
+  if (typeof value === 'number' && value > 20000 && value < 80000) {
+    // Excel serial date
+    const utcDays = Math.floor(value - 25569)
+    const date = new Date(utcDays * 86400 * 1000)
+    if (!Number.isNaN(date.getTime())) return date.toISOString()
+  }
+  const str = String(value).trim()
+  if (!str) return ''
+  const parsed = new Date(str)
+  if (!Number.isNaN(parsed.getTime())) return parsed.toISOString()
+  return str
+}
+
+const sanitizeBulkRow = (rawRow = {}) => {
+  const cleaned = {}
+  const warnings = []
+
+  for (const [key, rawValue] of Object.entries(rawRow)) {
+    if (!ALLOWED_FIELD_KEYS.has(key)) continue
+    if (rawValue === undefined || rawValue === null) continue
+    const strVal = String(rawValue).trim()
+    if (strVal === '') continue
+
+    if (NUMERIC_FIELDS.has(key)) {
+      const num = parseNumber(rawValue)
+      if (num === null) {
+        warnings.push(`Invalid number for ${key}: "${strVal}"`)
+      } else {
+        cleaned[key] = num
+      }
+    } else if (key === 'productType') {
+      cleaned.productType = strVal.toLowerCase().startsWith('w') ? 'wholesale' : 'retail'
+    } else if (key === 'unitCostCurrency') {
+      cleaned.unitCostCurrency = (strVal.toUpperCase() === 'USD' || strVal === '$') ? 'USD' : 'LRD'
+    } else if (key === 'expirationDate') {
+      cleaned.expirationDate = parseDateValue(rawValue)
+    } else {
+      cleaned[key] = strVal
+    }
+  }
+
+  return { cleaned, warnings }
+}
 
 const defaults = {
   storeId: '',
@@ -92,4 +173,104 @@ const adjustQuantity = async (id, delta) => {
   return findById(id)
 }
 
-module.exports = { collection, defaults, findById, findByItemID, create, update, remove, findAll, adjustQuantity }
+const bulkUpsert = async ({ storeId, ownerId = '', rows = [] }) => {
+  const existing = await findAll({ storeId })
+  const byName = new Map()
+  for (const product of existing) {
+    const key = String(product.productName || '').trim().toLowerCase()
+    if (key && !byName.has(key)) {
+      byName.set(key, product)
+    }
+  }
+
+  const now = new Date().toISOString()
+  let created = 0
+  let updated = 0
+  let skipped = 0
+  const warnings = []
+  const operations = []
+  const pendingOpById = new Map()
+
+  rows.forEach((rawRow, index) => {
+    const { cleaned, warnings: rowWarnings } = sanitizeBulkRow(rawRow)
+    if (rowWarnings.length > 0) {
+      warnings.push(`Row ${index + 1}: ${rowWarnings.join('; ')}`)
+    }
+
+    if (Object.keys(cleaned).length === 0) {
+      skipped += 1
+      return
+    }
+
+    const nameKey = cleaned.productName ? cleaned.productName.toLowerCase() : ''
+    const matched = nameKey ? byName.get(nameKey) : null
+
+    if (matched) {
+      const updateData = { ...cleaned, updatedAt: now }
+      const existingOp = pendingOpById.get(matched.id)
+      if (existingOp) {
+        existingOp.data = { ...existingOp.data, ...updateData }
+      } else {
+        const op = { type: 'update', id: matched.id, data: updateData }
+        operations.push(op)
+        pendingOpById.set(matched.id, op)
+      }
+      byName.set(nameKey, { ...matched, ...updateData })
+      updated += 1
+    } else {
+      const ref = collection.doc()
+      const docData = {
+        ...defaults,
+        ...cleaned,
+        itemID: cleaned.itemID || makeItemId('SKU'),
+        storeId,
+        ownerId: ownerId || '',
+        createdAt: now,
+        updatedAt: now
+      }
+      const op = { type: 'create', ref, data: docData }
+      operations.push(op)
+      pendingOpById.set(ref.id, op)
+      if (nameKey) {
+        byName.set(nameKey, { id: ref.id, ...docData })
+      }
+      created += 1
+    }
+  })
+
+  const BATCH_SIZE = 400
+  for (let i = 0; i < operations.length; i += BATCH_SIZE) {
+    const batch = db.batch()
+    const chunk = operations.slice(i, i + BATCH_SIZE)
+    for (const op of chunk) {
+      if (op.type === 'update') {
+        batch.update(collection.doc(op.id), op.data)
+      } else {
+        batch.set(op.ref, op.data)
+      }
+    }
+    await batch.commit()
+  }
+
+  return {
+    total: rows.length,
+    created,
+    updated,
+    skipped,
+    warnings
+  }
+}
+
+module.exports = {
+  collection,
+  defaults,
+  BULK_UPLOAD_FIELDS,
+  findById,
+  findByItemID,
+  create,
+  update,
+  remove,
+  findAll,
+  adjustQuantity,
+  bulkUpsert
+}
